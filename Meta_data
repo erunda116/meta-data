@@ -1,0 +1,112 @@
+
+const AD_ACCOUNT_ID = 'XXXX'; //Add ad account ID
+const SHEET_NAME = 'Ads Data';
+
+function updateMetaAdsData() {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_NAME);
+  sheet.getRange(2, 1, sheet.getLastRow(), sheet.getLastColumn()).clearContent();
+
+  // Загружаем объявления
+  const urlAds = `https://graph.facebook.com/v18.0/${AD_ACCOUNT_ID}/ads?fields=id,name,campaign_id,campaign_name,adset_id&access_token=${META_ACCESS_TOKEN}`;
+  const response = UrlFetchApp.fetch(urlAds);
+  const adsData = JSON.parse(response.getContentText()).data;
+
+  let rowIndex = 2;
+
+  adsData.forEach(ad => {
+    const adId = ad.id;
+    const adName = ad.name || '';
+    let campaignName = ad.campaign_name || '';
+    const campaignId = ad.campaign_id;
+    const adsetId = ad.adset_id;
+
+    // Если campaign_name пустой → подгружаем через campaignId
+    if (!campaignName && campaignId) {
+      try {
+        const urlCampaignName = `https://graph.facebook.com/v18.0/${campaignId}?fields=name&access_token=${META_ACCESS_TOKEN}`;
+        const campResp = UrlFetchApp.fetch(urlCampaignName);
+        const campData = JSON.parse(campResp.getContentText());
+        campaignName = campData.name || '';
+      } catch(e) {
+        Logger.log(`Ошибка при получении имени кампании ${campaignId}: ${e.message}`);
+      }
+    }
+
+    // Бюджет: сначала у кампании, потом у ad set
+    let budget = 0;
+    try {
+      if (campaignId) {
+        const urlCampaign = `https://graph.facebook.com/v18.0/${campaignId}?fields=daily_budget,lifetime_budget&access_token=${META_ACCESS_TOKEN}`;
+        const campaignResp = UrlFetchApp.fetch(urlCampaign);
+        const campaignData = JSON.parse(campaignResp.getContentText());
+        budget = parseFloat(campaignData.daily_budget || campaignData.lifetime_budget || 0) / 100;
+      }
+      if (budget === 0 && adsetId) {
+        const urlAdset = `https://graph.facebook.com/v18.0/${adsetId}?fields=daily_budget,lifetime_budget&access_token=${META_ACCESS_TOKEN}`;
+        const adsetResp = UrlFetchApp.fetch(urlAdset);
+        const adsetData = JSON.parse(adsetResp.getContentText());
+        budget = parseFloat(adsetData.daily_budget || adsetData.lifetime_budget || 0) / 100;
+      }
+    } catch(e) {
+      Logger.log(`Ошибка при получении бюджета для ad ID ${adId}: ${e.message}`);
+    }
+
+    // Insights за последние 7 дней
+    let impressions = 0, clicks = 0, spend = 0, leads = 0, cpl = 0;
+    try {
+      const urlInsights = `https://graph.facebook.com/v18.0/${adId}/insights?date_preset=last_7d&fields=impressions,clicks,spend,actions&access_token=${META_ACCESS_TOKEN}`;
+      const insightsResp = UrlFetchApp.fetch(urlInsights);
+      const insights = JSON.parse(insightsResp.getContentText()).data?.[0] || {};
+      impressions = insights.impressions || 0;
+      clicks = insights.clicks || 0;
+      spend = parseFloat(insights.spend) || 0;
+      leads = getLeadsFromActions(insights.actions);
+      cpl = leads > 0 ? (spend / leads).toFixed(2) : 0;
+    } catch(e) {
+      Logger.log(`Ошибка при получении insights для ad ID ${adId}: ${e.message}`);
+    }
+
+    // === Условие: записываем только если spend > 0 ===
+    if (spend > 0) {
+      sheet.getRange(rowIndex, 1).setValue(campaignName);
+      sheet.getRange(rowIndex, 2).setValue(adName);
+      sheet.getRange(rowIndex, 3).setValue(leads);
+      sheet.getRange(rowIndex, 4).setValue(cpl);
+      sheet.getRange(rowIndex, 5).setValue(spend);
+      sheet.getRange(rowIndex, 6).setValue(impressions);
+      sheet.getRange(rowIndex, 7).setValue(clicks);
+      sheet.getRange(rowIndex, 8).setValue(budget);
+      rowIndex++;
+    }
+  });
+
+  Logger.log('Meta Ads data updated successfully!');
+}
+
+function getLeadsFromActions(actions) {
+  if (!actions) return 0;
+  for (const action of actions) {
+    if (action.action_type === 'lead') return parseInt(action.value) || 0;
+  }
+  return 0;
+}
+
+// === Создание еженедельного триггера ===
+function createWeeklyTrigger() {
+  // Удаляем старые триггеры этой функции
+  const triggers = ScriptApp.getProjectTriggers();
+  for (const t of triggers) {
+    if (t.getHandlerFunction() === 'updateMetaAdsData') {
+      ScriptApp.deleteTrigger(t);
+    }
+  }
+
+  // Новый триггер: каждую неделю в понедельник в 7 утра UTC
+  ScriptApp.newTrigger('updateMetaAdsData')
+           .timeBased()
+           .onWeekDay(ScriptApp.WeekDay.MONDAY)
+           .atHour(7)
+           .create();
+
+  Logger.log('Weekly trigger created for Meta Ads data update');
+}
